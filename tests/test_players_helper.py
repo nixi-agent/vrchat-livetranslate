@@ -213,6 +213,11 @@ def test_payload_runs() -> None:
 
 
 def main() -> int:
+    # 这条用例是 POSIX 协议联调（socket.AF_UNIX / SCM_RIGHTS / os.getuid / /tmp），
+    # Windows 上不可能成立 —— 直接跳过，别让 Windows 腿红（Linux 腿仍在跑）。
+    if sys.platform != "linux":
+        print(f"SKIP 分玩家助手协议联调需要 POSIX socket/SCM_RIGHTS（当前 {sys.platform}）")
+        return 0
     test_helper_session_roundtrip()
     test_token_mismatch_rejected()
     test_frozen_command_shape()

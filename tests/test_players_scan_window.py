@@ -174,6 +174,9 @@ def test_challenge_zone() -> None:
 
 def test_samples_grouping() -> None:
     print("[capture] 分组口径：challenge 必须是 payload[3:7]（[1:5] 是错的）")
+    if sys.platform != "win32":
+        print("SKIP 该用例走 Windows 取钥实现（win_capture/procfs_win）")
+        return
     from vlt.players import gcm, win_capture as W
 
     peer = b"\xaa\xbb"
@@ -356,6 +359,9 @@ def test_recv_sticky() -> None:
 
 def test_persist_key() -> None:
     print("[keyd] 子进程扫到钥匙先自己落盘（连接断了也不白扫）")
+    if sys.platform != "win32":
+        print("SKIP 该用例走 Windows 取钥实现（win_capture/procfs_win）")
+        return
     import json
     import tempfile
 
@@ -396,6 +402,9 @@ def test_persist_key() -> None:
 
 def test_cache_disk_fallback() -> None:
     print("[capture] 会话缓存是空的也要能用磁盘缓存（否则开关一次翻译就重扫 34 GiB）")
+    if sys.platform != "win32":
+        print("SKIP 该用例走 Windows 取钥实现（win_capture/procfs_win）")
+        return
     from vlt.players import win_capture as W
 
     key = bytes(range(32))
@@ -437,6 +446,9 @@ def test_cache_disk_fallback() -> None:
 
 def test_fresh_reverify() -> None:
     print("[capture] 扫完要用**最新**流量复验：换过世界就当场改口，别装着钥匙干等")
+    if sys.platform != "win32":
+        print("SKIP 该用例走 Windows 取钥实现（win_capture/procfs_win）")
+        return
     from vlt.players import win_capture as W
 
     key = bytes(range(32))

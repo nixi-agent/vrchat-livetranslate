@@ -194,6 +194,9 @@ def test_samples_grouping() -> None:
 
 def test_forget_key() -> None:
     print("[capture] 密钥失效时必须连采集对象的缓存一起丢（否则永远「预热不可用」）")
+    if sys.platform != "win32":
+        print("SKIP 该用例走 Windows 采集实现（win_capture/procfs_win）")
+        return
     from vlt.players import win_capture as W
 
     class _Cache:
@@ -218,6 +221,9 @@ def test_forget_key() -> None:
 
 def test_shared_wait() -> None:
     print("[capture] 撞锁时等另一路的结果，而不是判失败（P1 回归）")
+    if sys.platform != "win32":
+        print("SKIP 该用例走 Windows 采集实现（win_capture/procfs_win）")
+        return
     from vlt.players import win_capture as W
 
     saved = (W._disk_key_read, W.keyd.scan_busy, W.key_win.verify_key,

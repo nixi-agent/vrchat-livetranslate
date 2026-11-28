@@ -539,6 +539,9 @@ def test_world_gate() -> None:
 
 def test_read_nobuf_alignment() -> None:
     print("[pagefile] NO_BUFFERING 的对齐前置条件（不满足就退回带缓存的老路）")
+    if sys.platform != "win32":
+        print("SKIP 该用例走 Windows pagefile.Disk（kernel32 SetFilePointerEx）")
+        return
     from vlt.players import pagefile as P
 
     d = P.Disk.__new__(P.Disk)

@@ -195,7 +195,7 @@ def test_tree_is_clean() -> None:
     bad_files: list[str] = []
     for path in targets:
         text = path.read_text(encoding="utf-8")
-        rel_path = str(path.relative_to(ROOT))
+        rel_path = path.relative_to(ROOT).as_posix()
         findings = scan_source(text, lib_code=_is_lib(path),
                                allow_privilege=rel_path in LIB_PRIVILEGE_ALLOWLIST)
         rel = path.relative_to(ROOT)

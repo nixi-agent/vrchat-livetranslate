@@ -35,6 +35,12 @@ ROOT = Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+# 这条用例依赖 POSIX libc（ctypes.CDLL("libc.so.6")）与 process_vm_readv：
+# Windows 上连 import 都会失败 —— 在导入 vlt.players 之前就跳过（Linux 腿仍在跑）。
+if sys.platform != "linux":
+    print(f"SKIP 分玩家 P0-b 离线验收依赖 POSIX libc / process_vm_readv（当前 {sys.platform}）")
+    raise SystemExit(0)
+
 from vlt.players import capture_linux, gcm, key_linux, opus, photon, procfs  # noqa: E402
 
 FAILS: list[str] = []

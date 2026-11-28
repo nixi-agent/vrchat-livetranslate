@@ -26,6 +26,7 @@ pagefile 扫描路径则用 :class:`Layout` 把卷内区间翻成**盘上绝对�
 from __future__ import annotations
 
 import ctypes
+import os
 import struct
 from collections.abc import Callable, Iterator
 from ctypes import wintypes as wt
@@ -57,7 +58,34 @@ FILE_SHARE_READ = 0x00000001
 FILE_SHARE_WRITE = 0x00000002
 OPEN_EXISTING = 3
 FILE_FLAG_SEQUENTIAL_SCAN = 0x08000000
+#: 绕过系统缓存读（DMA 直达用户缓冲）。扫 34 GiB 这种一次性数据全靠它：
+#: 走缓存会把 standby list 冲干净、还要和游戏自己换页抢内存。
+FILE_FLAG_NO_BUFFERING = 0x20000000
 INVALID_HANDLE_VALUE = ctypes.c_void_p(-1).value
+MEM_COMMIT = 0x1000
+MEM_RESERVE = 0x2000
+MEM_RELEASE = 0x8000
+PAGE_READWRITE = 0x04
+#: NO_BUFFERING 的硬要求：偏移、长度、缓冲地址全部按**扇区**对齐。
+#: 4 KiB 是本机 NTFS 卷扇区（物理扇区 512 的盘也满足这个更严的值）。
+READ_ALIGN = 4096
+
+
+def _alloc_aligned(size: int):
+    """按 `READ_ALIGN` 对齐分配一块可复用缓冲（VirtualAlloc 返回 64 KiB 对齐）。"""
+    k32 = _k32
+    k32.VirtualAlloc.restype = ctypes.c_void_p
+    k32.VirtualAlloc.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wt.DWORD, wt.DWORD]
+    return k32.VirtualAlloc(None, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE) or None
+
+
+def _free_aligned(ptr) -> None:
+    if not ptr:
+        return
+    k32 = _k32
+    k32.VirtualFree.restype = wt.BOOL
+    k32.VirtualFree.argtypes = [ctypes.c_void_p, ctypes.c_size_t, wt.DWORD]
+    k32.VirtualFree(ctypes.c_void_p(ptr), 0, MEM_RELEASE)
 
 # IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS：拿分区在物理盘上的起点与长度
 IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS = 0x00560000
@@ -72,6 +100,22 @@ ATTR_DATA = 0x80
 PAGEFILE_EXACT = frozenset({
     "pagefile.sys", "$pagefile", "$pagefile.sys", "$pagef~1.sys", "pagef~1.sys",
 })
+
+
+def _is_pagefile_name(name: str) -> bool:
+    """这个名字像不像 pagefile（含 8.3 短名 `pagef~1.sys`）。
+
+    「按缓存记录号直取」和「全表扫描」必须用**同一套**判据：以前两处都写成
+    `"pagefile" in name.lower()`，而 8.3 短名是 `pagef~1.sys`；万一某条记录只
+    剩短名，直取会判「不可信」退回全表扫，全表扫又用同一个子串判据找不到 ——
+    白扫 60 秒之后失败。
+    """
+    low = (name or "").lower()
+    return low in PAGEFILE_EXACT or "pagefile" in low
+
+#: 采信「记录号缓存」的下限。真的 pagefile.sys 至少是这个量级；比它小就说明那条
+#: MFT 记录早被系统重建成别的文件了（pagefile 改过大小/重建时记录号会变）。
+_HINT_MIN_BYTES = 64 << 20
 
 Log = Callable[[str], None] | None
 
@@ -252,12 +296,16 @@ class Disk:
       `Layout.resolve()` 给出，直接 `read_view(abs_off, len)`。
     """
 
-    def __init__(self, handle, base_offset: int, *, disk_no: int) -> None:
-        self._h = handle
+    def __init__(self, h, base_offset: int, disk_no: int = 0, *, h_nb=None) -> None:
+        self._h = h
         self.base_offset = int(base_offset)
         self.disk_no = disk_no
+        #: NO_BUFFERING 句柄（可选）。大顺序扫走它，小读仍走 `_h`。
+        self._h_nb = h_nb
         self._buf = None
         self._buf_size = 0
+        self._nb_buf = None
+        self._nb_size = 0
         self._closed = False
 
     @classmethod
@@ -273,11 +321,30 @@ class Disk:
         if h == INVALID_HANDLE_VALUE or not h:
             raise PagefileError(
                 f"打开物理盘 {path} 失败 err={ctypes.get_last_error()}（需要管理员）")
-        return cls(h, base_offset, disk_no=disk_no)
+        # 再开一个**绕系统缓存**的句柄给大顺序扫用。为什么要它：一次扫 34 GiB，
+        # 走缓存的话这批一次性数据会把 standby list 冲干净、还和游戏自己换页抢内存
+        # —— 本机实测同一块盘同一份 pagefile，速率在 88~691 MB/s 之间飘。失败就
+        # 算了（退回带缓存的老路），不影响取钥。
+        # 关掉：`VLT_READ_NOBUF=0`。
+        h_nb = None
+        if os.environ.get("VLT_READ_NOBUF", "1").strip() != "0":
+            h_nb = k32.CreateFileW(
+                path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE, None,
+                OPEN_EXISTING, FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN, None)
+            if h_nb == INVALID_HANDLE_VALUE or not h_nb:
+                h_nb = None
+        return cls(h, base_offset, disk_no=disk_no, h_nb=h_nb)
 
     def close(self) -> None:
         if not self._closed:
             _k32.CloseHandle(self._h)
+            if self._h_nb:
+                _k32.CloseHandle(self._h_nb)
+                self._h_nb = None
+            if self._nb_buf:
+                _free_aligned(self._nb_buf)
+                self._nb_buf = None
+                self._nb_size = 0
             self._closed = True
 
     def __enter__(self) -> Disk:
@@ -304,23 +371,77 @@ class Disk:
             raise PagefileError(f"ReadFile({pos},{size}) err={ctypes.get_last_error()}")
         return bytes(buf[:got.value])
 
+    def _read_aligned(self, offset: int, size: int) -> memoryview | None:
+        """走 `NO_BUFFERING` 句柄读一块；任何前置条件不满足就返回 None（调用方退老路）。
+
+        NO_BUFFERING 要求偏移、长度、**缓冲地址**全按扇区对齐。页文件 extent 的末尾
+        不一定对齐到 4 KiB，所以最后一块常常读不了 —— 那种情况直接交给带缓存的老路径，
+        不为了几 KiB 让整轮扫描失败。
+        """
+        pos = self._position(offset)
+        if pos % READ_ALIGN:
+            return None
+        # ⚠️ 句柄是 64 位 HANDLE：不写 argtypes 会被当 32 位 int 传（截断 → 读错
+        # 位置或静默失败）。`read()` 里也是这么设的。
+        _k32.SetFilePointerEx.restype = wt.BOOL
+        _k32.SetFilePointerEx.argtypes = [wt.HANDLE, ctypes.c_longlong,
+                                          ctypes.POINTER(ctypes.c_longlong), wt.DWORD]
+        _k32.ReadFile.restype = wt.BOOL
+        _k32.ReadFile.argtypes = [wt.HANDLE, ctypes.c_void_p, wt.DWORD,
+                                  ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+        want = int(size)
+        size = (want + READ_ALIGN - 1) // READ_ALIGN * READ_ALIGN
+        if size > self._nb_size:
+            if self._nb_buf:
+                _free_aligned(self._nb_buf)
+                self._nb_buf = None
+                self._nb_size = 0
+            self._nb_buf = _alloc_aligned(size)
+            if not self._nb_buf:
+                self._h_nb = None            # 分不出对齐缓冲：以后都走老路
+                return None
+            self._nb_size = size
+        cur = ctypes.c_longlong(0)
+        if not _k32.SetFilePointerEx(self._h_nb, pos, ctypes.byref(cur), 0):
+            return None
+        got = wt.DWORD(0)
+        if not _k32.ReadFile(self._h_nb, ctypes.c_void_p(self._nb_buf), size,
+                             ctypes.byref(got), None):
+            # 跨 extent 末尾 / 盘尾：老路径按字节读，不受对齐约束
+            return None
+        n = min(int(got.value), want)
+        return memoryview((ctypes.c_ubyte * n).from_address(self._nb_buf))
+
     def read_view(self, offset: int, size: int) -> memoryview:
         """读进复用缓冲，返回 memoryview（**下次读会被覆盖**，用完立刻 release）。
 
         单次 read 只有 ~65 MB/s（ctypes 数组分配 + 整块拷贝），复用缓冲后
         实测 1.2 GiB/s。
+
+        有 `NO_BUFFERING` 句柄时优先走它（绕系统缓存，大顺序扫更快也更稳）；
+        对齐不满足或系统拒绝就自动退回下面这条带缓存的老路。
         """
-        if size > self._buf_size:
-            self._buf = (ctypes.c_ubyte * size)()
-            self._buf_size = size
+        if self._h_nb is not None:
+            view = self._read_aligned(offset, size)
+            if view is not None:
+                return view
+        # ⚠️ 带缓存这条路**也必须按扇区读**：`\\.\PhysicalDriveN` 的 ReadFile 要求
+        # 偏移与长度都对齐，而扫描读的 `step + OVERLAP(39)` 天生不对齐 —— 实测会
+        # `err=87 (ERROR_INVALID_PARAMETER)`，而失败是按整窗处理的，表现成
+        # 「扫了 0.0 GiB」/「一个候选都没有」。所以向上取整读，返回时截回所需长度。
+        want = int(size)
+        read_size = (want + READ_ALIGN - 1) // READ_ALIGN * READ_ALIGN
+        if read_size > self._buf_size:
+            self._buf = (ctypes.c_ubyte * read_size)()
+            self._buf_size = read_size
         pos = self._position(offset)
         cur = ctypes.c_longlong(0)
         if not _k32.SetFilePointerEx(self._h, pos, ctypes.byref(cur), 0):
             raise PagefileError(f"SetFilePointerEx({pos}) err={ctypes.get_last_error()}")
         got = wt.DWORD(0)
-        if not _k32.ReadFile(self._h, self._buf, size, ctypes.byref(got), None):
-            raise PagefileError(f"ReadFile({pos},{size}) err={ctypes.get_last_error()}")
-        return memoryview(self._buf)[:got.value]
+        if not _k32.ReadFile(self._h, self._buf, read_size, ctypes.byref(got), None):
+            raise PagefileError(f"ReadFile({pos},{read_size}) err={ctypes.get_last_error()}")
+        return memoryview(self._buf)[:min(int(got.value), want)]
 
 
 # ---------------------------------------------------------------- NTFS 结构
@@ -642,6 +763,49 @@ class Pagefile:
                 f"real={self.real_bytes / 2**30:.2f} GiB")
 
 
+def _take_hint(mft: "_Mft", volume: Volume, hint_mft: int, *,
+               on_log: Log = None) -> Pagefile | None:
+    """按缓存的记录号直取 pagefile；**不可信就返回 None**，让调用方走全表扫描。
+
+    只判「解析出 extent」会踩坑：pagefile 被系统重建（改大小、换盘、重装）后，
+    同一个记录号会落到另一个完全不相干的小文件上，直取拿到的是一份 0 GiB 的
+    extent 区间 —— 扫描自然一条候选都出不来，还白弹一次 UAC（实测踩过：
+    pagefile 从 31 GiB 变 30 GiB 后，缓存的 mft#42614 指向了别的文件）。
+    """
+    rec = mft.record(hint_mft)
+    if rec is None:
+        if on_log:
+            on_log(f"mft#{hint_mft} 读不到记录，回退全表扫描")
+        return None
+    names = _record_names(rec)
+    runs, real = mft.stream_runs(hint_mft)
+    pf = _make_pagefile(hint_mft, names[0] if names else "pagefile.sys",
+                        runs, real, volume)
+    named = any(_is_pagefile_name(n) for n in names)
+    sized = bool(runs) and pf.allocated_bytes >= _HINT_MIN_BYTES
+    if not (named and sized):
+        if on_log:
+            why = []
+            if not runs:
+                why.append("解析不出 extent")
+            elif pf.allocated_bytes < _HINT_MIN_BYTES:
+                why.append(f"只占 {pf.allocated_bytes / 2**20:.1f} MiB")
+            if not named:
+                why.append(f"名字是 {names or '（读不到）'}")
+            on_log(f"缓存的 mft#{hint_mft} 已不可信（{'；'.join(why)}），"
+                   "回退全表扫描")
+        return None
+    if on_log:
+        on_log(f"{pf.summary()}（按 mft#{hint_mft} 直取）")
+    return pf
+
+
+def _record_names(rec: bytes) -> list[str]:
+    """记录里的所有 FILE_NAME 值（长名与 8.3 短名各一条）。"""
+    return [nm for at, a in _iter_attrs(rec) if at == ATTR_FILE_NAME
+            for nm in (_parse_file_name(a),) if nm]
+
+
 def find_pagefile(
     disk: Disk,
     volume: Volume,
@@ -652,19 +816,15 @@ def find_pagefile(
     """定位 pagefile.sys。
 
     ``hint_mft`` 给了就先按记录号直接解析（省掉整表扫描，实测 72 s → 0 s）；
-    解析不出 extent 就退回全 MFT 扫描。扫描时**不遇到第一个就返回** —— MFT 里
-    名字带 "pagefile" 的还有普通文件，按 (精确名, 物理占用) 取最大。
+    但**直取结果要过校验**（见 ``_take_hint``）—— 不可信就退回全 MFT 扫描。
+    扫描时**不遇到第一个就返回** —— MFT 里名字带 "pagefile" 的还有普通文件，
+    按 (精确名, 物理占用) 取最大。
     """
     mft = _Mft(disk, volume, on_log=on_log)
     if hint_mft:
-        runs, real = mft.stream_runs(hint_mft)
-        if runs:
-            pf = _make_pagefile(hint_mft, "pagefile.sys", runs, real, volume)
-            if on_log:
-                on_log(f"{pf.summary()}（按 mft#{hint_mft} 直取）")
+        pf = _take_hint(mft, volume, hint_mft, on_log=on_log)
+        if pf is not None:
             return pf
-        if on_log:
-            on_log(f"mft#{hint_mft} 直取失败，回退全表扫描")
 
     best: tuple | None = None
     scanned = 0
@@ -675,9 +835,8 @@ def find_pagefile(
         rec = _apply_fixup(rec, volume.bytes_per_sector)
         if not struct.unpack_from("<H", rec, 0x16)[0] & 0x01:   # 未使用的记录
             continue
-        names = [nm for at, a in _iter_attrs(rec) if at == ATTR_FILE_NAME
-                 for nm in (_parse_file_name(a),) if nm]
-        if not any("pagefile" in n.lower() for n in names):
+        names = _record_names(rec)
+        if not any(_is_pagefile_name(n) for n in names):
             continue
         runs, real = mft.stream_runs(idx)
         if not runs:

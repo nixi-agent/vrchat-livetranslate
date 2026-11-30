@@ -76,8 +76,10 @@ MAX_LINE = 8 << 20
 # 冻结产物用这个开关把自己重新拉起来当助手（`run_gui.py` 在导入 GUI 之前拦）。
 KEYD_SWITCH = "--vlt-keyd"
 # 扫一遍 31 GiB 实测 21 s（#137 的吞吐口径），加 trim + 定位，240 s 是「绝不会误杀」的量级。
-# 之前为了给「challenge 展开 2048 处」留时间抬到过 420 s —— 锚点取对之后不需要了。
-DEFAULT_LIFETIME = 240.0
+# 但 pagefile 可能被挪到别的盘且大得多（实测 I:\pagefile.sys = 50 GiB，机械盘/热盘
+# 吞吐可能只有 100~200 MB/s → 250~500 s），240 s 会把「还在扫」误杀成「没找到」。
+# 900 s 是给 50 GiB 慢盘留出的上限；扫完就退，不会真跑满。
+DEFAULT_LIFETIME = 900.0
 # 主程序等 UAC + 子进程启动的时间窗。用户可能慢慢点确认。
 ACCEPT_TIMEOUT = 90.0
 # 子进程连回主程序的超时：提权进程从 ShellExecute 到解释器就绪一般 < 3 s。
@@ -576,13 +578,14 @@ def _scan_job_inner(job: dict, *, pid: int, conn: socket.socket,
         last[0] = elapsed
         log(f"扫 pagefile：{done / 2**30:.1f} GiB / {elapsed:.1f}s")
 
+    drive = pagefile.pagefile_drive()
     try:
-        disk, layout = pagefile.open_volume("C")
+        disk, layout = pagefile.open_volume(drive)
     except pagefile.PagefileError as exc:
         return {"ok": False, "fatal": True,
-                "error": f"打不开系统盘所在的物理盘：{exc}"}
+                "error": f"打不开 pagefile 所在卷 {drive}: 的物理盘：{exc}"}
     segs = f"，{len(layout.extents)} 段" if len(layout.extents) > 1 else ""
-    log(f"系统盘在 PhysicalDrive{layout.disk_no}"
+    log(f"pagefile 卷 {drive}: 在 PhysicalDrive{layout.disk_no}"
         f"（盘上起点 {layout.base_offset / 2**30:.1f} GiB{segs}）")
     compression = _memory_compression_state()
     if compression:
@@ -615,7 +618,8 @@ def _scan_job_inner(job: dict, *, pid: int, conn: socket.socket,
             hint = 0
         pf = pagefile.find_pagefile(disk, volume, hint_mft=hint, on_log=log)
         if pf is None:
-            return {"ok": False, "fatal": True, "error": "没在 MFT 里定位到 pagefile.sys"}
+            return {"ok": False, "fatal": True,
+                    "error": f"没在卷 {drive}: 的 MFT 里定位到 pagefile.sys"}
         log(pf.summary())
         # 无论后面成不成，这个记录号都值得带回去缓存：hint 过期时正是靠这一次
         # 全表扫描把它纠正过来的，失败也照样写回。

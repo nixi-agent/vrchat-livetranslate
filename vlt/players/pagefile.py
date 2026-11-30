@@ -259,6 +259,72 @@ class Layout:
         return out
 
 
+def configured_paths() -> list[str]:
+    """注册表里配置的页文件路径（可能多个；`?:\\` 这类系统托管写法跳过）。
+
+    Windows 只在 `HKLM\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\
+    Memory Management\\PagingFiles` 里保存**配置**；用户把 pagefile 挪到别的盘
+    （实测：`I:\\pagefile.sys`）时，C: 的 MFT 里根本没有 pagefile.sys ——
+    只看 C: 的旧实现会报「扫描 324 万条记录未找到 pagefile」。
+    """
+    try:
+        import winreg
+        with winreg.OpenKey(
+                winreg.HKEY_LOCAL_MACHINE,
+                r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management") as k:
+            raw, _ = winreg.QueryValueEx(k, "PagingFiles")
+    except (ImportError, OSError):
+        return []
+    items = raw if isinstance(raw, (list, tuple)) else [raw]
+    out: list[str] = []
+    for item in items:
+        p = str(item or "").strip().split(" ")[0].strip('"')
+        if len(p) >= 3 and p[1] == ":" and p[0].isalpha():
+            out.append(p)
+    return out
+
+
+def _wmi_pagefile_path() -> str:
+    """实际在用的页文件路径（注册表没写 / 写的是 `?:\\` 时的兜底）。
+
+    子进程本来就是提权起来的，WMI 读得到；查询失败一律当没有。
+    """
+    try:
+        import subprocess
+        p = subprocess.run(
+            ["powershell", "-NoProfile", "-NonInteractive", "-Command",
+             "(Get-CimInstance Win32_PageFileUsage | Select-Object -First 1).Name"],
+            capture_output=True, text=True, timeout=8,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        text = (p.stdout or "").strip()
+        return text.splitlines()[0].strip() if text else ""
+    except (OSError, subprocess.SubprocessError, IndexError):
+        return ""
+
+
+def pagefile_drive(default: str = "C") -> str:
+    """`pagefile.sys` 所在的卷盘符（配置里有多个时取**实际存在**的那个）。
+
+    调用方拿它去 `open_volume()`：pagefile 不在系统盘时（实测 `I:\\pagefile.sys`）
+    必须打开 I: 所在的那块物理盘，否则整个 MFT 里都找不到 pagefile.sys。
+    顺序：注册表配置 → WMI 实际使用 → `default`。
+    """
+    paths = configured_paths()
+    # 配置里可能留着改盘前的旧条目：优先选文件真的在的那个盘
+    for p in paths:
+        try:
+            if os.path.exists(p):
+                return p[0].upper()
+        except OSError:
+            pass
+    for p in paths:
+        return p[0].upper()
+    p = _wmi_pagefile_path()
+    if len(p) >= 3 and p[1] == ":" and p[0].isalpha():
+        return p[0].upper()
+    return default
+
+
 def open_volume(drive: str = "C") -> tuple["Disk", Layout]:
     """打开「卷起点所在的那块物理盘」，并把它的分段布局一起交回来。
 

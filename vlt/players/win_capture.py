@@ -116,9 +116,9 @@ DIR_REFRESH_S = 2.0
 # 立刻重试只会再弹一次 UAC —— 用户看到的就是「一直弹窗但一直拿不到密钥」
 # （实测 27 秒里连弹了 6 次）。同一进程冷却期内直接报错，不再拉起子进程。
 ELEVATE_COOLDOWN_S = 25.0
-# 让路等待的上限：一路扫描的生命周期是 240 s（keyd.DEFAULT_LIFETIME），让路的一方
-# 必须比它长，否则「等到一半自己放弃、又去抢盘」。300 s 覆盖 240 + 定位 + 余量。
-WAIT_SHARED_MAX_S = 300.0
+# 让路等待的上限：一路扫描的生命周期是 900 s（keyd.DEFAULT_LIFETIME），让路的一方
+# 必须比它长，否则「等到一半自己放弃、又去抢盘」。900 s 与扫描上限同量级。
+WAIT_SHARED_MAX_S = 900.0
 # 轮询间隔：落盘是整文件覆盖写，2 s 足够，也不至于把磁盘唤醒得太勤。
 WAIT_SHARED_POLL_S = 2.0
 
@@ -698,15 +698,16 @@ class _WinCapture:
     def _scan_local(self, ident: key_win.Identity, groups: dict,
                     flows: dict) -> gcm.KeyHit:
         """已是管理员：本进程直接读盘扫，省掉一次子进程往返。"""
+        drive = pagefile.pagefile_drive()
         try:
-            disk, layout = pagefile.open_volume("C")
+            disk, layout = pagefile.open_volume(drive)
         except pagefile.PagefileError as exc:
             raise KeyUnavailable(
-                f"打不开系统盘所在的物理盘：{exc}\n"
+                f"打不开 pagefile 所在卷 {drive}: 的物理盘：{exc}\n"
                 "取钥要读 pagefile.sys 的原始扇区，这一步必须管理员权限（会弹一次 UAC）",
                 fatal=True,
             ) from exc
-        self._status("info", f"系统盘在 PhysicalDrive{layout.disk_no}"
+        self._status("info", f"pagefile 卷 {drive}: 在 PhysicalDrive{layout.disk_no}"
                             f"（盘上起点 {layout.base_offset / 2**30:.1f} GiB）")
 
         with disk:
@@ -724,7 +725,8 @@ class _WinCapture:
             pf = pagefile.find_pagefile(disk, volume, hint_mft=hint,
                                         on_log=lambda m: self._status("info", m))
             if pf is None:
-                raise KeyUnavailable("没在 MFT 里定位到 pagefile.sys", fatal=True)
+                raise KeyUnavailable(
+                    f"没在卷 {drive}: 的 MFT 里定位到 pagefile.sys", fatal=True)
             self._status("info", f"{pf.summary()}")
             if not pf.real_bytes:
                 raise KeyUnavailable("pagefile 是空的：取钥前要先进一次世界", fatal=True)

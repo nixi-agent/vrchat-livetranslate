@@ -78,7 +78,8 @@ CHUNK = 8 << 20                                # 8 MiB/块
 WINDOW = 32 << 20                              # 32 MiB/窗
 #: 扫描总预算。36 GiB pagefile 单线程实测 ~1.2 GiB/s ≈ 30 s，这里留足余量；
 #: 原来 45 s 在机械盘/热 pagefile 上必然超时（超时 = 「没找到密钥」的假阴性）。
-SCAN_TIMEOUT = 180.0
+#: 50 GiB 慢盘（实测 100~200 MB/s）需要 250~500 s，故取 600 s。
+SCAN_TIMEOUT = 600.0
 #: 并发线程数：read_view 复用缓冲后单线程 ~1 GiB/s（空载）；带游戏在跑时 4 线程实测更快
 KEY_SCAN_THREADS = 4
 MIN_FLOW_PACKETS = 2                           # 一个 flow 至少 2 包才算数
@@ -716,9 +717,10 @@ def scan_key(pf: pagefile.Pagefile, samples, *,
     total = sum(n for _off, n in spans)
     if layout is None:
         if base_offset is None:
-            got = pagefile.base_offset_for("C")
+            got = pagefile.base_offset_for(pagefile.pagefile_drive())
             if got is None:
-                raise OSError("拿不到 C: 的分区起始偏移（pagefile.base_offset_for 返回 None）")
+                raise OSError("拿不到 pagefile 所在卷的分区起始偏移"
+                              "（pagefile.base_offset_for 返回 None）")
             base_offset = got
         layout = _layout_from_one_extent(spans, disk_no, int(base_offset))
 

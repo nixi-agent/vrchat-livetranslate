@@ -698,15 +698,16 @@ class _WinCapture:
     def _scan_local(self, ident: key_win.Identity, groups: dict,
                     flows: dict) -> gcm.KeyHit:
         """已是管理员：本进程直接读盘扫，省掉一次子进程往返。"""
+        drive = pagefile.pagefile_drive()
         try:
-            disk, layout = pagefile.open_volume("C")
+            disk, layout = pagefile.open_volume(drive)
         except pagefile.PagefileError as exc:
             raise KeyUnavailable(
-                f"打不开系统盘所在的物理盘：{exc}\n"
+                f"打不开 pagefile 所在卷 {drive}: 的物理盘：{exc}\n"
                 "取钥要读 pagefile.sys 的原始扇区，这一步必须管理员权限（会弹一次 UAC）",
                 fatal=True,
             ) from exc
-        self._status("info", f"系统盘在 PhysicalDrive{layout.disk_no}"
+        self._status("info", f"pagefile 卷 {drive}: 在 PhysicalDrive{layout.disk_no}"
                             f"（盘上起点 {layout.base_offset / 2**30:.1f} GiB）")
 
         with disk:
@@ -724,7 +725,8 @@ class _WinCapture:
             pf = pagefile.find_pagefile(disk, volume, hint_mft=hint,
                                         on_log=lambda m: self._status("info", m))
             if pf is None:
-                raise KeyUnavailable("没在 MFT 里定位到 pagefile.sys", fatal=True)
+                raise KeyUnavailable(
+                    f"没在卷 {drive}: 的 MFT 里定位到 pagefile.sys", fatal=True)
             self._status("info", f"{pf.summary()}")
             if not pf.real_bytes:
                 raise KeyUnavailable("pagefile 是空的：取钥前要先进一次世界", fatal=True)

@@ -237,6 +237,24 @@ def t_phys_tasks_rejects_drops() -> None:
     check("消息里带丢了多少字节", "4096" in str(raised), f"{raised}")
 
 
+def t_pagefile_drive() -> None:
+    """pagefile 不在系统盘时，drive 必须按配置/实际使用返回（不许硬编码 C）。
+
+    真机实例：pagefile 被挪到 I:（51200 MB），旧实现只看 C: 的 MFT ——
+    324 万条记录里找不到 pagefile.sys，取钥根本没开始。
+    """
+    print("[pagefile_drive] 按实际 pagefile 定位卷（注册表 / WMI 兜底）")
+    paths = pagefile.configured_paths()
+    check("configured_paths 返回 list", isinstance(paths, list))
+    check("每个路径都是盘符开头",
+          all(len(p) >= 3 and p[1] == ":" for p in paths), str(paths))
+    d = pagefile.pagefile_drive()
+    check("返回单个大写字母", len(d) == 1 and d.isalpha() and d.isupper(), d)
+    for name in ("keyd.py", "win_capture.py"):
+        text = (Path(ROOT) / "vlt" / "players" / name).read_text(encoding="utf-8")
+        check(f"{name} 不写死 open_volume(\"C\")", 'open_volume("C")' not in text)
+
+
 def t_callsites_use_open_volume() -> None:
     print("[回归] 取钥调用点不许再写死 disk 0")
     players = Path(ROOT) / "vlt" / "players"
@@ -316,6 +334,7 @@ def main() -> int:
     t_phys_tasks_splits()
     t_phys_tasks_rejects_drops()
     t_legacy_layout_covers_spans()
+    t_pagefile_drive()
     t_callsites_use_open_volume()
     t_worker_records_unread()
 

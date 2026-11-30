@@ -576,13 +576,14 @@ def _scan_job_inner(job: dict, *, pid: int, conn: socket.socket,
         last[0] = elapsed
         log(f"扫 pagefile：{done / 2**30:.1f} GiB / {elapsed:.1f}s")
 
+    drive = pagefile.pagefile_drive()
     try:
-        disk, layout = pagefile.open_volume("C")
+        disk, layout = pagefile.open_volume(drive)
     except pagefile.PagefileError as exc:
         return {"ok": False, "fatal": True,
-                "error": f"打不开系统盘所在的物理盘：{exc}"}
+                "error": f"打不开 pagefile 所在卷 {drive}: 的物理盘：{exc}"}
     segs = f"，{len(layout.extents)} 段" if len(layout.extents) > 1 else ""
-    log(f"系统盘在 PhysicalDrive{layout.disk_no}"
+    log(f"pagefile 卷 {drive}: 在 PhysicalDrive{layout.disk_no}"
         f"（盘上起点 {layout.base_offset / 2**30:.1f} GiB{segs}）")
     compression = _memory_compression_state()
     if compression:
@@ -615,7 +616,8 @@ def _scan_job_inner(job: dict, *, pid: int, conn: socket.socket,
             hint = 0
         pf = pagefile.find_pagefile(disk, volume, hint_mft=hint, on_log=log)
         if pf is None:
-            return {"ok": False, "fatal": True, "error": "没在 MFT 里定位到 pagefile.sys"}
+            return {"ok": False, "fatal": True,
+                    "error": f"没在卷 {drive}: 的 MFT 里定位到 pagefile.sys"}
         log(pf.summary())
         # 无论后面成不成，这个记录号都值得带回去缓存：hint 过期时正是靠这一次
         # 全表扫描把它纠正过来的，失败也照样写回。

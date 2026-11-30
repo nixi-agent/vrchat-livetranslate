@@ -716,9 +716,10 @@ def scan_key(pf: pagefile.Pagefile, samples, *,
     total = sum(n for _off, n in spans)
     if layout is None:
         if base_offset is None:
-            got = pagefile.base_offset_for("C")
+            got = pagefile.base_offset_for(pagefile.pagefile_drive())
             if got is None:
-                raise OSError("拿不到 C: 的分区起始偏移（pagefile.base_offset_for 返回 None）")
+                raise OSError("拿不到 pagefile 所在卷的分区起始偏移"
+                              "（pagefile.base_offset_for 返回 None）")
             base_offset = got
         layout = _layout_from_one_extent(spans, disk_no, int(base_offset))
 

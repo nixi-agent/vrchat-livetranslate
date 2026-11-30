@@ -76,8 +76,10 @@ MAX_LINE = 8 << 20
 # 冻结产物用这个开关把自己重新拉起来当助手（`run_gui.py` 在导入 GUI 之前拦）。
 KEYD_SWITCH = "--vlt-keyd"
 # 扫一遍 31 GiB 实测 21 s（#137 的吞吐口径），加 trim + 定位，240 s 是「绝不会误杀」的量级。
-# 之前为了给「challenge 展开 2048 处」留时间抬到过 420 s —— 锚点取对之后不需要了。
-DEFAULT_LIFETIME = 240.0
+# 但 pagefile 可能被挪到别的盘且大得多（实测 I:\pagefile.sys = 50 GiB，机械盘/热盘
+# 吞吐可能只有 100~200 MB/s → 250~500 s），240 s 会把「还在扫」误杀成「没找到」。
+# 900 s 是给 50 GiB 慢盘留出的上限；扫完就退，不会真跑满。
+DEFAULT_LIFETIME = 900.0
 # 主程序等 UAC + 子进程启动的时间窗。用户可能慢慢点确认。
 ACCEPT_TIMEOUT = 90.0
 # 子进程连回主程序的超时：提权进程从 ShellExecute 到解释器就绪一般 < 3 s。
